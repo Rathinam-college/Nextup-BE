@@ -2445,23 +2445,34 @@ class RoutineWorkItemViewSet(viewsets.ModelViewSet):
         qs = RoutineWorkItem.objects.filter(is_active=True)
 
         # Strict Routine Work Isolation:
-        # Non-GM users ONLY see routine checklist items assigned to them or created by them.
-        # They never see routine items assigned to other staff or managers.
-        if not user.is_gm_or_super():
-            qs = qs.filter(Q(assigned_to=user) | Q(created_by=user))
+        # 1. GM and Super Admin see all routine checklist items across all departments.
+        # 2. Department Manager sees routine checklist items for their department.
+        # 3. Staff members strictly and ONLY see checklist items assigned to them.
+        if user.is_gm_or_super():
+            pass
+        elif user.role == User.ROLE_DEPT_MANAGER and user.department:
+            qs = qs.filter(department=user.department)
+        else: # STAFF (or user without department)
+            qs = qs.filter(assigned_to=user)
 
         freq = self.request.query_params.get('frequency')
         if freq and freq != 'ALL':
             qs = qs.filter(frequency=freq)
 
         dept = self.request.query_params.get('department')
-        if dept and dept != 'ALL' and user.is_gm_or_super():
-            qs = qs.filter(department_id=dept)
+        if dept and dept != 'ALL':
+            if user.is_gm_or_super():
+                qs = qs.filter(department_id=dept)
+            elif user.role == User.ROLE_DEPT_MANAGER and user.department:
+                if str(dept) != str(user.department_id):
+                    return RoutineWorkItem.objects.none()
 
         staff = self.request.query_params.get('assigned_to')
         if staff and staff != 'ALL':
             if user.is_gm_or_super():
                 qs = qs.filter(assigned_to_id=staff)
+            elif user.role == User.ROLE_DEPT_MANAGER and user.department:
+                qs = qs.filter(assigned_to_id=staff, department=user.department)
             else:
                 if str(staff) != str(user.id):
                     return RoutineWorkItem.objects.none()
@@ -2552,8 +2563,32 @@ class RoutineWorkLogViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = RoutineWorkLogSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def _resolve_user(self, request):
+        user = request.user
+        if not user or not user.is_authenticated:
+            user_id = request.headers.get('X-Active-User-Id') or request.META.get('HTTP_X_ACTIVE_USER_ID')
+            if user_id:
+                user = User.objects.filter(pk=user_id, is_active=True).first()
+        return user
+
     def get_queryset(self):
+        user = self._resolve_user(self.request)
+        if not user:
+            return RoutineWorkLog.objects.none()
+
         qs = RoutineWorkLog.objects.all()
+
+        # Strict Routine Work Log Isolation:
+        # GM/Super Admin see all logs.
+        # Dept Manager sees logs of their department.
+        # Staff see only logs of items assigned to them or completed by them.
+        if user.is_gm_or_super():
+            pass
+        elif user.role == User.ROLE_DEPT_MANAGER and user.department:
+            qs = qs.filter(Q(item__department=user.department) | Q(item__assigned_to=user) | Q(completed_by=user))
+        else: # STAFF
+            qs = qs.filter(Q(item__assigned_to=user) | Q(completed_by=user))
+
         item_id = self.request.query_params.get('item')
         if item_id:
             qs = qs.filter(item_id=item_id)
