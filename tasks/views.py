@@ -2431,6 +2431,7 @@ def download_latest_apk(request):
     """
     from django.http import FileResponse, Http404
     candidate_paths = [
+        os.path.join(settings.BASE_DIR, 'NextUp.apk'),
         os.path.join(settings.BASE_DIR, '..', 'task_tracker_frontend', 'public', 'NextUp.apk'),
         os.path.join(settings.BASE_DIR, '..', 'task_tracker_frontend', 'dist', 'NextUp.apk'),
         os.path.join(settings.BASE_DIR, '..', 'apk_download', 'NextUp.apk'),
