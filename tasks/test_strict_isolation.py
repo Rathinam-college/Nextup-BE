@@ -168,10 +168,59 @@ def run_verification():
         assert resp_pavit_stats.data['total_tasks'] == 2, f"SECURITY VIOLATION: Stats counted non-assigned tasks! Got: {resp_pavit_stats.data['total_tasks']}"
         print("[VERIFIED 7] Dashboard stats strictly count only the user's assigned tasks (2 tasks).")
 
+        # Verification 8: 3-Member Multi-Assignee Cross-Department Task Visibility (both quoted-string and int IDs)
+        import json as _json
+        third_dept = Department.objects.create(name='Civil Verify Dept', code='CVV', description='Civil Verification Dept')
+        co_m2 = User.objects.create(username='co_member_2_verify', email='co2@verify.local', role=User.ROLE_STAFF, department=it_dept)
+        co_m3 = User.objects.create(username='co_member_3_verify', email='co3@verify.local', role=User.ROLE_DEPT_MANAGER, department=third_dept)
+        team_meta = [
+            {'index': 1, 'deptName': td.name, 'deptCode': td.code, 'departmentId': str(td.id), 'staffName': nandha.username, 'staffId': str(nandha.id)},
+            {'index': 2, 'deptName': it_dept.name, 'deptCode': it_dept.code, 'departmentId': str(it_dept.id), 'staffName': co_m2.username, 'staffId': str(co_m2.id)},
+            {'index': 3, 'deptName': third_dept.name, 'deptCode': third_dept.code, 'departmentId': third_dept.id, 'staffName': co_m3.username, 'staffId': co_m3.id, 'assignedToId': co_m3.id},
+        ]
+        t_multi = Task.objects.create(
+            title='3-Member Joint Audit Task',
+            description=f"Joint audit\n\n<!-- CO_ASSIGN_TEAM:{_json.dumps(team_meta, separators=(',', ':'))} -->",
+            department=td,
+            assigned_to=nandha,
+            created_by=gm,
+            priority='HIGH',
+        )
+
+        email_recipients = {u.id for u in get_task_target_recipients(t_multi)}
+        assert email_recipients == {nandha.id, co_m2.id, co_m3.id}, f"Target recipients mismatch: {email_recipients}"
+
+        for member_label, member_user in [('Member1', nandha), ('Member2(str-id)', co_m2), ('Member3(int-id)', co_m3)]:
+            req_m = Request(rf.get('/api/tasks/'))
+            req_m._user = member_user
+            tview_m = TaskViewSet()
+            tview_m.request = req_m
+            m_ids = [t.id for t in tview_m.get_queryset()]
+            assert t_multi.id in m_ids, f"VISIBILITY BUG: {member_label} could NOT see multi-assigned task!"
+
+            req_my = Request(rf.get('/api/tasks/?my_tasks=1'))
+            req_my._user = member_user
+            tview_m.request = req_my
+            my_ids = [t.id for t in tview_m.get_queryset()]
+            assert t_multi.id in my_ids, f"VISIBILITY BUG: {member_label} could NOT see multi-assigned task under ?my_tasks=1!"
+
+            req_m_stats = rf.get('/api/dashboard-stats/')
+            req_m_stats.user = member_user
+            m_stats = dashboard_stats(req_m_stats)
+            assert m_stats.data['total_tasks'] >= 1, f"STATS BUG: {member_label} stats missed multi-assigned task!"
+
+        # Unrelated user Pavithran (same dept as Member 1!) must NOT see t_multi
+        req_pavit_m = Request(rf.get('/api/tasks/'))
+        req_pavit_m._user = pavit
+        tview_p = TaskViewSet()
+        tview_p.request = req_pavit_m
+        assert t_multi.id not in [t.id for t in tview_p.get_queryset()], "PRIVACY VIOLATION: Unrelated staff saw 3-member task!"
+        print("[VERIFIED 8] 3-member cross-department task (quoted & integer JSON IDs) is visible to ALL 3 members and hidden from non-members.")
+
         # Rollback all test data so database remains unchanged
         transaction.set_rollback(True)
         print("\n=======================================================")
-        print("  ALL 7 STRICT TASK ISOLATION TESTS PASSED PERFECTLY!  ")
+        print("  ALL 8 STRICT TASK ISOLATION TESTS PASSED PERFECTLY!  ")
         print("=======================================================\n")
 
 

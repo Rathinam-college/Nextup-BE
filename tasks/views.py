@@ -42,7 +42,8 @@ from .services import (
     send_expo_push_notification, record_user_login, record_user_logout,
     sync_email_credentials,
     notify_meeting_scheduled, notify_meeting_reminder,
-    parse_task_meeting_data, build_google_calendar_url
+    parse_task_meeting_data, build_google_calendar_url,
+    build_co_assign_task_q, build_co_assign_dept_q, get_task_target_recipients
 )
 
 
@@ -211,25 +212,27 @@ class TaskViewSet(viewsets.ModelViewSet):
         if not user.is_gm_or_super():
             qs = qs.exclude(
                 Q(is_gm_own_task=True) |
-                Q(assigned_to__role__in=[User.ROLE_GENERAL_MANAGER, User.ROLE_SUPER_ADMIN]) |
-                Q(department__code__iexact='GM') |
-                Q(department__name__icontains='General Management')
+                (
+                    (
+                        Q(assigned_to__role__in=[User.ROLE_GENERAL_MANAGER, User.ROLE_SUPER_ADMIN]) |
+                        Q(department__code__iexact='GM') |
+                        Q(department__name__icontains='General Management')
+                    )
+                    & ~Q(description__icontains='<!-- CO_ASSIGN_TEAM:')
+                )
             )
             # Strictly isolate to only tasks where the user is directly assigned, created, or explicitly co-assigned
             co_filter = (
                 Q(assigned_to=user) |
                 Q(created_by=user) |
-                Q(description__icontains=f'"assignedToId": {user.id}') |
-                Q(description__icontains=f'"assignedToId":{user.id}') |
-                Q(description__icontains=f'"staffId": {user.id}') |
-                Q(description__icontains=f'"staffId":{user.id}')
+                build_co_assign_task_q(user.id)
             )
             qs = qs.filter(co_filter)
 
         # Filters
         dept_id = self.request.query_params.get('department')
         if dept_id and user.is_gm_or_super():
-            qs = qs.filter(department_id=dept_id)
+            qs = qs.filter(Q(department_id=dept_id) | build_co_assign_dept_q(dept_id))
 
         status_filter = self.request.query_params.get('status')
         if status_filter:
@@ -242,15 +245,16 @@ class TaskViewSet(viewsets.ModelViewSet):
         assigned_filter = self.request.query_params.get('assigned_to')
         if assigned_filter:
             if user.is_gm_or_super():
-                qs = qs.filter(assigned_to_id=assigned_filter)
+                qs = qs.filter(Q(assigned_to_id=assigned_filter) | build_co_assign_task_q(assigned_filter))
             else:
                 if str(assigned_filter) != str(user.id):
                     return Task.objects.none()
+                qs = qs.filter(Q(assigned_to=user) | build_co_assign_task_q(user.id))
 
         # Staff 'My Tasks' specific filter
         my_tasks = self.request.query_params.get('my_tasks')
         if my_tasks in ['true', '1']:
-            qs = qs.filter(assigned_to=user)
+            qs = qs.filter(Q(assigned_to=user) | build_co_assign_task_q(user.id))
 
         return qs
 
@@ -368,8 +372,9 @@ class TaskViewSet(viewsets.ModelViewSet):
         user = self.request.user
         task = self.get_object()
 
-        # Allow GM, Super Admin, task creator, or assigned staff to edit details
-        if not (user.is_gm_or_super() or task.created_by == user or task.assigned_to == user):
+        # Allow GM, Super Admin, task creator, primary assignee, or co-assigned staff to update task
+        co_recipients = get_task_target_recipients(task)
+        if not (user.is_gm_or_super() or task.created_by == user or task.assigned_to == user or user in co_recipients):
             raise PermissionDenied("Permission denied: You do not have permission to edit this task.")
 
         task = self.get_object()
@@ -641,41 +646,45 @@ class TaskViewSet(viewsets.ModelViewSet):
         to the assigned staff member and department manager.
         """
         task = self.get_object()
-        if not task.assigned_to:
+        recipients = get_task_target_recipients(task)
+        if not task.assigned_to and not recipients:
             return Response({'error': 'Cannot send timeline reminder for unassigned task.'}, status=status.HTTP_400_BAD_REQUEST)
 
         notify_timeline_reminder(task, triggered_by=request.user)
+        recipient_names = ', '.join(sorted({r.get_full_name() or r.username for r in recipients})) or (task.assigned_to.username if task.assigned_to else 'Team')
         log_activity(
             request.user,
             "SENT_TIMELINE_REMINDER",
-            f"Sent timeline reminder email for task '{task.title}' to {task.assigned_to.username}",
+            f"Sent timeline reminder email for task '{task.title}' to {recipient_names}",
             task=task
         )
         return Response({
             'status': 'success',
-            'message': f"Timeline reminder email sent to {task.assigned_to.get_full_name() or task.assigned_to.username} ({task.assigned_to.email})."
+            'message': f"Timeline reminder email sent to {recipient_names}."
         })
 
     @action(detail=True, methods=['post'], url_path='send-assignment-email')
     def send_assignment_email(self, request, pk=None):
         """
         Instant 1-click endpoint to dispatch task assignment details & timeline email
-        to the assigned staff person.
+        to the assigned and co-assigned staff members.
         """
         task = self.get_object()
-        if not task.assigned_to:
+        recipients = get_task_target_recipients(task)
+        if not task.assigned_to and not recipients:
             return Response({'error': 'Cannot send assignment email for an unassigned task.'}, status=status.HTTP_400_BAD_REQUEST)
 
         notify_task_assigned(task, assigned_by=request.user)
+        recipient_emails = ', '.join(sorted({r.email or r.username for r in recipients}))
         log_activity(
             request.user,
             "SENT_ASSIGNMENT_EMAIL",
-            f"Sent task assignment email for '{task.title}' to {task.assigned_to.username} ({task.assigned_to.email})",
+            f"Sent task assignment email for '{task.title}' to {recipient_emails}",
             task=task
         )
         return Response({
             'status': 'success',
-            'message': f"Task assignment email sent to {task.assigned_to.get_full_name() or task.assigned_to.username} ({task.assigned_to.email})."
+            'message': f"Task assignment email sent to {len(recipients)} assignee(s): {recipient_emails}."
         })
 
     @action(detail=True, methods=['post'], url_path='send-meeting-reminder')
@@ -904,10 +913,8 @@ class TaskCommentViewSet(viewsets.ModelViewSet):
             # A user can strictly only see notes/comments on tasks assigned or co-assigned to them
             co_filter = (
                 Q(task__assigned_to=user) |
-                Q(task__description__icontains=f'"assignedToId": {user.id}') |
-                Q(task__description__icontains=f'"assignedToId":{user.id}') |
-                Q(task__description__icontains=f'"staffId": {user.id}') |
-                Q(task__description__icontains=f'"staffId":{user.id}')
+                Q(task__created_by=user) |
+                build_co_assign_task_q(user.id, field_prefix='task__')
             )
             qs = qs.filter(co_filter)
         task_id = self.request.query_params.get('task')
@@ -1023,12 +1030,17 @@ class ActivityLogViewSet(viewsets.ReadOnlyModelViewSet):
         if not user.is_gm_or_super():
             qs = qs.exclude(
                 Q(task__is_gm_own_task=True) |
-                Q(task__assigned_to__role__in=[User.ROLE_GENERAL_MANAGER, User.ROLE_SUPER_ADMIN]) |
-                Q(department__code__iexact='GM') |
-                Q(department__name__icontains='General Management')
+                (
+                    (
+                        Q(task__assigned_to__role__in=[User.ROLE_GENERAL_MANAGER, User.ROLE_SUPER_ADMIN]) |
+                        Q(department__code__iexact='GM') |
+                        Q(department__name__icontains='General Management')
+                    )
+                    & ~Q(task__description__icontains='<!-- CO_ASSIGN_TEAM:')
+                )
             )
-            # Strictly show activities on tasks assigned to the user or actions performed by the user
-            qs = qs.filter(Q(user=user) | Q(task__assigned_to=user))
+            # Strictly show activities on tasks assigned or co-assigned to the user or actions performed by the user
+            qs = qs.filter(Q(user=user) | Q(task__assigned_to=user) | build_co_assign_task_q(user.id, field_prefix='task__'))
         return qs.order_by('-timestamp')[:100]
 
 
@@ -1263,16 +1275,19 @@ def dashboard_stats(request):
     if not user.is_gm_or_super():
         tasks_qs = tasks_qs.exclude(
             Q(is_gm_own_task=True) |
-            Q(assigned_to__role__in=[User.ROLE_GENERAL_MANAGER, User.ROLE_SUPER_ADMIN]) |
-            Q(department__code__iexact='GM') |
-            Q(department__name__icontains='General Management')
+            (
+                (
+                    Q(assigned_to__role__in=[User.ROLE_GENERAL_MANAGER, User.ROLE_SUPER_ADMIN]) |
+                    Q(department__code__iexact='GM') |
+                    Q(department__name__icontains='General Management')
+                )
+                & ~Q(description__icontains='<!-- CO_ASSIGN_TEAM:')
+            )
         )
         co_filter = (
             Q(assigned_to=user) |
-            Q(description__icontains=f'"assignedToId": {user.id}') |
-            Q(description__icontains=f'"assignedToId":{user.id}') |
-            Q(description__icontains=f'"staffId": {user.id}') |
-            Q(description__icontains=f'"staffId":{user.id}')
+            Q(created_by=user) |
+            build_co_assign_task_q(user.id)
         )
         tasks_qs = tasks_qs.filter(co_filter)
 

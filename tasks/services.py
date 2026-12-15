@@ -881,11 +881,7 @@ def dispatch_email_and_notification(recipient, subject, body, event_type, task=N
         'WORK_DAY_START', 'WORK_DAY_WRAPUP', 'MORNING_REMINDER', 'EVENING_REMINDER'
     ):
         has_active = Task.objects.filter(
-            Q(assigned_to=recipient) |
-            Q(description__icontains=f'"assignedToId": {recipient.id}') |
-            Q(description__icontains=f'"assignedToId":{recipient.id}') |
-            Q(description__icontains=f'"staffId": {recipient.id}') |
-            Q(description__icontains=f'"staffId":{recipient.id}'),
+            Q(assigned_to=recipient) | build_co_assign_task_q(recipient.id),
             status__in=[Task.STATUS_TODO, Task.STATUS_IN_PROGRESS, Task.STATUS_CHANGES_REQUESTED]
         ).exists()
         if not has_active:
@@ -1030,6 +1026,44 @@ def is_gm_own_task(task):
     return False
 
 
+def build_co_assign_task_q(user_id, field_prefix=''):
+    """
+    Builds a DB Q filter matching tasks where user_id appears in CO_ASSIGN_TEAM
+    or MEETING_DATA JSON metadata inside description, supporting both numeric
+    and quoted-string JSON IDs accurately without substring prefix false matches.
+    """
+    uid = str(user_id).strip()
+    desc_field = f"{field_prefix}description__icontains"
+    q = Q()
+    for key in ('assignedToId', 'staffId'):
+        q |= Q(**{desc_field: f'"{key}":"{uid}"'})
+        q |= Q(**{desc_field: f'"{key}": "{uid}"'})
+        for sep in (',', '}', ' '):
+            q |= Q(**{desc_field: f'"{key}":{uid}{sep}'})
+            q |= Q(**{desc_field: f'"{key}": {uid}{sep}'})
+    meeting_q = (
+        Q(**{desc_field: f'"id":"{uid}"'})
+        | Q(**{desc_field: f'"id": "{uid}"'})
+        | Q(**{desc_field: f'"id":{uid},'})
+        | Q(**{desc_field: f'"id": {uid},'})
+    )
+    q |= (Q(**{f"{field_prefix}description__icontains": '<!-- MEETING_DATA:'}) & meeting_q)
+    return q
+
+
+def build_co_assign_dept_q(dept_id, field_prefix=''):
+    """
+    Matches tasks where dept_id appears as a co-assigned departmentId in CO_ASSIGN_TEAM.
+    """
+    did = str(dept_id).strip()
+    desc_field = f"{field_prefix}description__icontains"
+    q = Q(**{desc_field: f'"departmentId":"{did}"'}) | Q(**{desc_field: f'"departmentId": "{did}"'})
+    for sep in (',', '}', ' '):
+        q |= Q(**{desc_field: f'"departmentId":{did}{sep}'})
+        q |= Q(**{desc_field: f'"departmentId": {did}{sep}'})
+    return q
+
+
 def get_task_target_recipients(task):
     """
     Strict Task Isolation:
@@ -1047,10 +1081,13 @@ def get_task_target_recipients(task):
             team_info = json.loads(match.group(1))
             for item in team_info:
                 assigned_to_id = item.get('assignedToId') or item.get('staffId')
-                if assigned_to_id:
-                    co_user = User.objects.filter(id=assigned_to_id, is_active=True).first()
-                    if co_user:
-                        recipients.add(co_user)
+                if assigned_to_id is not None and str(assigned_to_id).strip() != '':
+                    try:
+                        co_user = User.objects.filter(id=int(assigned_to_id), is_active=True).first()
+                        if co_user:
+                            recipients.add(co_user)
+                    except (ValueError, TypeError):
+                        pass
         except Exception:
             pass
     return recipients
@@ -2170,11 +2207,7 @@ def dispatch_morning_9am_work_email(user=None, force=False):
     for r in recipients:
         try:
             active_tasks = Task.objects.filter(
-                Q(assigned_to=r) |
-                Q(description__icontains=f'"assignedToId": {r.id}') |
-                Q(description__icontains=f'"assignedToId":{r.id}') |
-                Q(description__icontains=f'"staffId": {r.id}') |
-                Q(description__icontains=f'"staffId":{r.id}'),
+                Q(assigned_to=r) | build_co_assign_task_q(r.id),
                 status__in=ACTIVE_STAFF_TASK_STATUSES
             ).order_by('due_date', '-priority')
 
@@ -2280,11 +2313,7 @@ def dispatch_evening_6pm_work_email(user=None, force=False):
     for r in recipients:
         try:
             active_tasks = Task.objects.filter(
-                Q(assigned_to=r) |
-                Q(description__icontains=f'"assignedToId": {r.id}') |
-                Q(description__icontains=f'"assignedToId":{r.id}') |
-                Q(description__icontains=f'"staffId": {r.id}') |
-                Q(description__icontains=f'"staffId":{r.id}'),
+                Q(assigned_to=r) | build_co_assign_task_q(r.id),
                 status__in=ACTIVE_STAFF_TASK_STATUSES
             ).order_by('due_date', '-priority')
 
@@ -2409,14 +2438,14 @@ def dispatch_urgent_and_due_date_reminders(user=None, force=False):
     ).select_related('assigned_to', 'department', 'created_by')
 
     if user:
-        tasks_qs = tasks_qs.filter(assigned_to=user)
+        tasks_qs = tasks_qs.filter(Q(assigned_to=user) | build_co_assign_task_q(user.id))
 
     dispatched = 0
     items = []
 
     for task in tasks_qs:
-        assignee = task.assigned_to
-        if not assignee:
+        target_users = [user] if user else sorted(get_task_target_recipients(task), key=lambda u: u.id)
+        if not target_users:
             continue
 
         if task.due_date and task.due_date < today:
@@ -2430,59 +2459,63 @@ def dispatch_urgent_and_due_date_reminders(user=None, force=False):
             headline = f"🚨 [URGENT DELIVERABLE] '{task.title}'"
             urgency = "URGENT"
 
-        body = (
-            f"Hello {assignee.get_full_name() or assignee.username},\n\n"
-            f"⚠️ URGENT TASK REMINDER:\n"
-            f"• Deliverable: #{task.id} {task.title}\n"
-            f"• Department: {task.department.name} ({task.department.code})\n"
-            f"• Priority: {task.get_priority_display()}\n"
-            f"• Target Deadline: {task.due_date or 'Immediate'}\n"
-            f"• Status: {task.get_status_display()}\n\n"
-            f"Please prioritize this task and submit your deliverables before 6:00 PM."
-        )
+        dept_display = f"{task.department.name} ({task.department.code})" if task.department else "General"
+        dept_code_str = task.department.code if task.department else "NextUp"
 
-        html_body = build_branded_html_email(
-            title=f"{headline} [{task.department.code if task.department else 'NextUp'}]",
-            recipient_name=assignee.get_full_name() or assignee.username,
-            badge_text=f"🚨 {urgency.replace('_', ' ')}",
-            badge_variant="urgent",
-            headline=f"Urgent Deliverable: {task.title}",
-            intro_lines=[
-                f"⚠️ Urgent deliverable reminder for task <strong>'{html.escape(task.title)}'</strong>."
-            ],
-            details_dict=[
-                ("Deliverable", f"#{task.id} {task.title}"),
-                ("Department", f"{task.department.name} ({task.department.code})" if task.department else "General"),
-                ("Priority", task.get_priority_display()),
-                ("Target Deadline", str(task.due_date) if task.due_date else "Immediate"),
-                ("Status", task.get_status_display()),
-            ],
-            description_text=(task.description or "").strip(),
-            action_url="https://www.rguedu.in/nextup/",
-            action_text="Open Deliverable in NextUp",
-            closing_text="Please prioritize this task and submit your deliverables before 6:00 PM."
-        )
-
-        try:
-            dispatch_email_and_notification(
-                recipient=assignee,
-                subject=f"{headline} [{task.department.code}]",
-                body=body,
-                event_type='URGENT_TASK_REMINDER',
-                task=task,
-                title=headline,
-                html_body=html_body,
+        for assignee in target_users:
+            body = (
+                f"Hello {assignee.get_full_name() or assignee.username},\n\n"
+                f"⚠️ URGENT TASK REMINDER:\n"
+                f"• Deliverable: #{task.id} {task.title}\n"
+                f"• Department: {dept_display}\n"
+                f"• Priority: {task.get_priority_display()}\n"
+                f"• Target Deadline: {task.due_date or 'Immediate'}\n"
+                f"• Status: {task.get_status_display()}\n\n"
+                f"Please prioritize this task and submit your deliverables before 6:00 PM."
             )
-            dispatched += 1
-            items.append({
-                'task_id': task.id,
-                'title': task.title,
-                'urgency': urgency,
-                'due_date': str(task.due_date) if task.due_date else None,
-                'assigned_to': assignee.username,
-            })
-        except Exception as e:
-            print(f"[UrgentReminder] Error dispatching to {assignee}: {e}")
+
+            html_body = build_branded_html_email(
+                title=f"{headline} [{dept_code_str}]",
+                recipient_name=assignee.get_full_name() or assignee.username,
+                badge_text=f"🚨 {urgency.replace('_', ' ')}",
+                badge_variant="urgent",
+                headline=f"Urgent Deliverable: {task.title}",
+                intro_lines=[
+                    f"⚠️ Urgent deliverable reminder for task <strong>'{html.escape(task.title)}'</strong>."
+                ],
+                details_dict=[
+                    ("Deliverable", f"#{task.id} {task.title}"),
+                    ("Department", dept_display),
+                    ("Priority", task.get_priority_display()),
+                    ("Target Deadline", str(task.due_date) if task.due_date else "Immediate"),
+                    ("Status", task.get_status_display()),
+                ],
+                description_text=(task.description or "").strip(),
+                action_url="https://www.rguedu.in/nextup/",
+                action_text="Open Deliverable in NextUp",
+                closing_text="Please prioritize this task and submit your deliverables before 6:00 PM."
+            )
+
+            try:
+                dispatch_email_and_notification(
+                    recipient=assignee,
+                    subject=f"{headline} [{dept_code_str}]",
+                    body=body,
+                    event_type='URGENT_TASK_REMINDER',
+                    task=task,
+                    title=headline,
+                    html_body=html_body,
+                )
+                dispatched += 1
+                items.append({
+                    'task_id': task.id,
+                    'title': task.title,
+                    'urgency': urgency,
+                    'due_date': str(task.due_date) if task.due_date else None,
+                    'assigned_to': assignee.username,
+                })
+            except Exception as e:
+                print(f"[UrgentReminder] Error dispatching to {assignee}: {e}")
 
     return {
         'count': dispatched,
