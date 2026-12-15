@@ -242,18 +242,14 @@ def seed_institutional_routines():
         if not dept:
             continue
 
-        assignee = (
-            User.objects.filter(department=dept, role=User.ROLE_DEPT_MANAGER, is_active=True).first()
-            or User.objects.filter(department=dept, is_active=True).first()
-        )
-
+        # Department-wide institutional SOP checklists are shared across the entire department team (assigned_to=None).
         obj, created = RoutineWorkItem.objects.get_or_create(
             title=entry['title'],
             department=dept,
             defaults={
                 'description': entry['description'],
                 'frequency': entry['frequency'],
-                'assigned_to': assignee,
+                'assigned_to': None,
                 'created_by': creator,
                 'priority': entry['priority'],
                 'target_time': entry['target_time'],
@@ -266,9 +262,15 @@ def seed_institutional_routines():
             created_count += 1
         else:
             existing_count += 1
+            fields_to_update = []
             if not obj.is_active:
                 obj.is_active = True
-                obj.save(update_fields=['is_active'])
+                fields_to_update.append('is_active')
+            if obj.assigned_to is not None and obj.created_by_id == creator.id:
+                obj.assigned_to = None
+                fields_to_update.append('assigned_to')
+            if fields_to_update:
+                obj.save(update_fields=fields_to_update)
 
     return created_count, existing_count
 

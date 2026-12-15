@@ -115,13 +115,19 @@ def run_verification():
         assert nandha in recipients_t3 and pavit in recipients_t3, "FAILURE: Co-assignees missing in t3!"
         print("[VERIFIED 4] Notifications strictly sent only to assignee and co-assignees. Never leaked to other staff/managers.")
 
-        # Verification 5: Routine Work Checklist Departmental Visibility & Cross-Dept Isolation
+        # Verification 5: Routine Work Checklist Privacy, GM Self-Assign & Departmental Sharing
         it_dept = Department.objects.filter(code='IT').first() or Department.objects.create(
             name='IT Verify Dept', code='ITV', description='Verification Dept'
         )
-        r1 = RoutineWorkItem.objects.create(title='Nandha Daily Inspection', department=td, assigned_to=nandha, created_by=gm, frequency='DAILY')
-        r2 = RoutineWorkItem.objects.create(title='Pavithran Daily Bus Cleaning', department=td, assigned_to=pavit, created_by=gm, frequency='DAILY')
-        r3 = RoutineWorkItem.objects.create(title='IT Data Center Temperature Check', department=it_dept, created_by=gm, frequency='DAILY')
+        # 5a. Specific user assignment is hidden from other department users
+        r1 = RoutineWorkItem.objects.create(title='Nandha Only Private Routine', department=td, assigned_to=nandha, created_by=gm, frequency='DAILY')
+        # 5b. Department-wide (assigned_to=None) is shared within TD only
+        r2 = RoutineWorkItem.objects.create(title='TD Shared Department SOP', department=td, assigned_to=None, created_by=gm, frequency='DAILY')
+        # 5c. Other department SOP is hidden from TD
+        r3 = RoutineWorkItem.objects.create(title='IT Data Center Temperature Check', department=it_dept, assigned_to=None, created_by=gm, frequency='DAILY')
+        # 5d. GM / Admin Self-Assigned item (even under TD or All Depts) is strictly visible ONLY to that user
+        r_gm_self = RoutineWorkItem.objects.create(title='GM Self Private Review', department=td, assigned_to=gm, created_by=gm, frequency='DAILY')
+        r_admin_self = RoutineWorkItem.objects.create(title='Admin Self Private Check', department=None, assigned_to=admin, created_by=admin, frequency='DAILY')
 
         rview = RoutineWorkItemViewSet()
         req_pavit_r = Request(rf.get('/api/routine-items/'))
@@ -129,10 +135,19 @@ def run_verification():
         rview.request = req_pavit_r
         pavit_routine_ids = [r.id for r in rview.get_queryset()]
 
-        assert r1.id in pavit_routine_ids, "FAILURE: Pavithran did not see same-department routine item r1!"
-        assert r2.id in pavit_routine_ids, "FAILURE: Pavithran did not see his routine item r2!"
-        assert r3.id not in pavit_routine_ids, "SECURITY VIOLATION: Pavithran saw other-department routine item r3!"
-        print("[VERIFIED 5] Same-department users share routine checklists while other departments stay isolated.")
+        assert r1.id not in pavit_routine_ids, "PRIVACY VIOLATION: Pavithran saw Nandha user-assigned item r1!"
+        assert r2.id in pavit_routine_ids, "FAILURE: Pavithran did not see TD shared department item r2!"
+        assert r3.id not in pavit_routine_ids, "SECURITY VIOLATION: Pavithran saw other-department item r3!"
+        assert r_gm_self.id not in pavit_routine_ids, "PRIVACY VIOLATION: Pavithran saw GM self-assigned item!"
+        assert r_admin_self.id not in pavit_routine_ids, "PRIVACY VIOLATION: Pavithran saw Admin self-assigned item!"
+
+        req_gm_r = Request(rf.get('/api/routine-items/'))
+        req_gm_r._user = gm
+        rview.request = req_gm_r
+        gm_routine_ids = [r.id for r in rview.get_queryset()]
+        assert r_gm_self.id in gm_routine_ids, "FAILURE: GM did not see his own self-assigned item!"
+        assert r_admin_self.id not in gm_routine_ids, "PRIVACY VIOLATION: GM saw Admin's self-assigned item!"
+        print("[VERIFIED 5] Self-assigned & user-assigned routine items are strictly private to that user; dept-team items stay scoped to dept.")
 
         # Verification 6: Unauthorized Direct Task Detail Access (404)
         # Pavithran attempts to fetch Nandha's task t1 by ID

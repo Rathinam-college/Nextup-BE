@@ -9,7 +9,7 @@ from django.core.management import call_command
 from django.db import connection, transaction
 from django.http import HttpResponse
 from django.utils import timezone
-from django.db.models import Q, Count
+from django.db.models import Q, Count, F
 from django.contrib.auth import authenticate, login, logout
 from rest_framework import viewsets, permissions, status
 from rest_framework.decorators import action, api_view, permission_classes, authentication_classes
@@ -2485,23 +2485,34 @@ class RoutineWorkItemViewSet(viewsets.ModelViewSet):
             'department', 'assigned_to', 'created_by', 'last_completed_by'
         )
 
-        # Departmental Routine Work Visibility:
-        # 1. GM and Super Admin see all routine checklist items across all departments.
-        # 2. Any department user (Manager or Staff) sees all items in their department,
-        #    plus any items directly assigned to them or created by them.
-        # 3. Users without a department see items assigned to them or created by them.
+        # Strict Routine Work Privacy & Visibility:
+        # 1. Self-assigned items (assigned_to == created_by) and items assigned to GM/SuperAdmin
+        #    are STRICTLY private: ONLY shown to the assigned user (never shown to anyone else).
+        # 2. Items assigned to a specific staff/manager (assigned_to != None) are NOT shown to
+        #    other colleagues in the department — only to that assigned user (and GM oversight if delegated by non-self).
+        # 3. Department Team items (assigned_to is None) are shared within that department + GM/Admin.
         if user.is_gm_or_super():
-            pass
+            qs = qs.filter(
+                Q(assigned_to=user)
+                | Q(assigned_to__isnull=True)
+                | (
+                    Q(assigned_to__isnull=False)
+                    & ~Q(assigned_to=F('created_by'))
+                    & ~Q(assigned_to__role__in=[User.ROLE_GENERAL_MANAGER, User.ROLE_SUPER_ADMIN])
+                )
+            )
         elif user.department:
             qs = qs.filter(
-                Q(department=user.department)
-                | Q(department__isnull=True, created_by__department=user.department)
-                | Q(department__isnull=True, assigned_to__department=user.department)
-                | Q(assigned_to=user)
-                | Q(created_by=user)
+                Q(assigned_to=user)
+                | Q(assigned_to__isnull=True, department=user.department)
+                | Q(assigned_to__isnull=True, department__isnull=True, created_by__department=user.department)
+                | Q(assigned_to__isnull=True, created_by=user)
             )
         else:
-            qs = qs.filter(Q(assigned_to=user) | Q(created_by=user))
+            qs = qs.filter(
+                Q(assigned_to=user)
+                | Q(assigned_to__isnull=True, created_by=user)
+            )
 
         freq = self.request.query_params.get('frequency')
         if freq and freq != 'ALL':
@@ -2548,17 +2559,27 @@ class RoutineWorkItemViewSet(viewsets.ModelViewSet):
             department=item.department
         )
 
+    def _is_private_to_assignee(self, instance):
+        if not instance.assigned_to_id:
+            return False
+        if instance.assigned_to_id == instance.created_by_id:
+            return True
+        return instance.assigned_to.role in [User.ROLE_GENERAL_MANAGER, User.ROLE_SUPER_ADMIN]
+
     def perform_update(self, serializer):
         user = self._resolve_user(self.request)
         if not user:
             raise PermissionDenied("Authentication required to update routine checklist items.")
         instance = serializer.instance
-        is_allowed = (
-            user.is_gm_or_super()
-            or instance.created_by_id == user.id
-            or instance.assigned_to_id == user.id
-            or (user.department_id and instance.department_id == user.department_id)
-        )
+        if self._is_private_to_assignee(instance):
+            is_allowed = (instance.assigned_to_id == user.id)
+        else:
+            is_allowed = (
+                user.is_gm_or_super()
+                or instance.created_by_id == user.id
+                or instance.assigned_to_id == user.id
+                or (instance.assigned_to_id is None and user.department_id and instance.department_id == user.department_id)
+            )
         if not is_allowed:
             raise PermissionDenied("You do not have permission to update this checklist item.")
 
@@ -2579,13 +2600,16 @@ class RoutineWorkItemViewSet(viewsets.ModelViewSet):
         user = self._resolve_user(self.request)
         if not user:
             raise PermissionDenied("Authentication required to delete routine checklist items.")
-        is_allowed = (
-            user.is_gm_or_super()
-            or instance.created_by_id == user.id
-            or (user.role == User.ROLE_DEPT_MANAGER and user.department_id and instance.department_id == user.department_id)
-        )
+        if self._is_private_to_assignee(instance):
+            is_allowed = (instance.assigned_to_id == user.id)
+        else:
+            is_allowed = (
+                user.is_gm_or_super()
+                or instance.created_by_id == user.id
+                or (user.role == User.ROLE_DEPT_MANAGER and user.department_id and instance.department_id == user.department_id)
+            )
         if not is_allowed:
-            raise PermissionDenied("Only GM, Department Manager, or the creator can delete a routine checklist item.")
+            raise PermissionDenied("Only the assigned owner, GM, Department Manager, or creator can delete a routine checklist item.")
 
         title = instance.title
         dept = instance.department
@@ -2698,21 +2722,31 @@ class RoutineWorkLogViewSet(viewsets.ReadOnlyModelViewSet):
 
         qs = RoutineWorkLog.objects.all()
 
-        # Routine Work Log Isolation:
-        # GM/Super Admin see all logs.
-        # Department users (Managers & Staff) see logs for items in their department or created/completed by them.
-        # Users without a department see logs of items assigned to/created by/completed by them.
+        # Routine Work Log Privacy & Isolation:
+        # Matches RoutineWorkItem visibility so self-assigned & user-assigned completion logs stay private.
         if user.is_gm_or_super():
-            pass
+            qs = qs.filter(
+                Q(item__assigned_to=user)
+                | Q(item__assigned_to__isnull=True)
+                | (
+                    Q(item__assigned_to__isnull=False)
+                    & ~Q(item__assigned_to=F('item__created_by'))
+                    & ~Q(item__assigned_to__role__in=[User.ROLE_GENERAL_MANAGER, User.ROLE_SUPER_ADMIN])
+                )
+            )
         elif user.department:
             qs = qs.filter(
-                Q(item__department=user.department)
-                | Q(item__assigned_to=user)
-                | Q(item__created_by=user)
-                | Q(completed_by=user)
+                Q(item__assigned_to=user)
+                | Q(item__assigned_to__isnull=True, item__department=user.department)
+                | Q(item__assigned_to__isnull=True, item__department__isnull=True, item__created_by__department=user.department)
+                | Q(item__assigned_to__isnull=True, completed_by=user)
             )
         else:
-            qs = qs.filter(Q(item__assigned_to=user) | Q(item__created_by=user) | Q(completed_by=user))
+            qs = qs.filter(
+                Q(item__assigned_to=user)
+                | Q(item__assigned_to__isnull=True, item__created_by=user)
+                | Q(item__assigned_to__isnull=True, completed_by=user)
+            )
 
         item_id = self.request.query_params.get('item')
         if item_id:
