@@ -363,7 +363,10 @@ class UserSessionLogSerializer(serializers.ModelSerializer):
 
 
 class RoutineWorkLogSerializer(serializers.ModelSerializer):
+    item_id = serializers.IntegerField(source='item.id', read_only=True)
+    completed_by_id = serializers.IntegerField(source='completed_by.id', read_only=True, default=None, allow_null=True)
     completed_by_name = serializers.SerializerMethodField()
+    completed_by_email = serializers.CharField(source='completed_by.email', read_only=True, default='')
     item_title = serializers.CharField(source='item.title', read_only=True, default='')
     item_frequency = serializers.CharField(source='item.frequency', read_only=True, default='DAILY')
     department_id = serializers.IntegerField(source='item.department.id', read_only=True, default=None, allow_null=True)
@@ -375,9 +378,9 @@ class RoutineWorkLogSerializer(serializers.ModelSerializer):
     class Meta:
         model = RoutineWorkLog
         fields = [
-            'id', 'item', 'item_title', 'item_frequency', 'department_id', 'department_name', 'department_code',
-            'target_count', 'unit', 'completed_by', 'completed_by_name', 'completed_at', 'period_identifier',
-            'count', 'notes', 'status'
+            'id', 'item', 'item_id', 'item_title', 'item_frequency', 'department_id', 'department_name', 'department_code',
+            'target_count', 'unit', 'completed_by', 'completed_by_id', 'completed_by_name', 'completed_by_email',
+            'completed_at', 'period_identifier', 'count', 'notes', 'status'
         ]
         read_only_fields = ['completed_at']
 
@@ -388,8 +391,9 @@ class RoutineWorkLogSerializer(serializers.ModelSerializer):
 
 
 class RoutineWorkItemSerializer(serializers.ModelSerializer):
-    department_name = serializers.CharField(source='department.name', read_only=True)
-    department_code = serializers.CharField(source='department.code', read_only=True)
+    department_id = serializers.IntegerField(source='department.id', read_only=True, default=None, allow_null=True)
+    department_name = serializers.CharField(source='department.name', read_only=True, default='')
+    department_code = serializers.CharField(source='department.code', read_only=True, default='')
     assigned_to_name = serializers.SerializerMethodField()
     created_by_name = serializers.SerializerMethodField()
     last_completed_by_name = serializers.SerializerMethodField()
@@ -397,13 +401,28 @@ class RoutineWorkItemSerializer(serializers.ModelSerializer):
     class Meta:
         model = RoutineWorkItem
         fields = [
-            'id', 'title', 'description', 'frequency', 'department', 'department_name', 'department_code',
+            'id', 'title', 'description', 'frequency', 'department', 'department_id', 'department_name', 'department_code',
             'assigned_to', 'assigned_to_name', 'created_by', 'created_by_name', 'priority', 'target_time',
             'target_count', 'unit', 'last_completed_count',
             'is_active', 'last_completed_at', 'last_completed_by', 'last_completed_by_name',
             'completion_notes', 'created_at', 'updated_at'
         ]
         read_only_fields = ['created_at', 'updated_at', 'created_by']
+
+    def to_internal_value(self, data):
+        # Coerce empty strings / null cleanly so routine saves never fail 400
+        mutable = dict(data) if isinstance(data, dict) else {}
+        for text_field in ('description', 'target_time', 'unit', 'completion_notes'):
+            if text_field in mutable and mutable[text_field] is None:
+                mutable[text_field] = ''
+        for fk_field in ('department', 'assigned_to'):
+            if fk_field in mutable and mutable[fk_field] in ('', 'null', 'undefined', 0, '0'):
+                mutable[fk_field] = None
+        if 'target_count' in mutable and mutable['target_count'] in ('', None):
+            mutable['target_count'] = 0
+        if 'last_completed_count' in mutable and mutable['last_completed_count'] in ('', None):
+            mutable['last_completed_count'] = 0
+        return super().to_internal_value(mutable)
 
     def get_assigned_to_name(self, obj):
         if obj.assigned_to:

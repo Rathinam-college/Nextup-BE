@@ -1634,6 +1634,12 @@ def generate_fallback_sql_dump(db_name, db_user):
         'tasks_notification',
         'tasks_dispatchedemaillog',
         'tasks_activitylog',
+        'tasks_selftask',
+        'tasks_selfnote',
+        'tasks_userdevice',
+        'tasks_usersessionlog',
+        'tasks_routineworkitem',
+        'tasks_routineworklog',
         'django_session',
     ]
 
@@ -1806,6 +1812,12 @@ def restore_database_sql(request):
                     pass
             else:
                 tables_to_truncate = [
+                    'tasks_routineworklog',
+                    'tasks_routineworkitem',
+                    'tasks_selftask',
+                    'tasks_selfnote',
+                    'tasks_userdevice',
+                    'tasks_usersessionlog',
                     'tasks_taskcomment',
                     'tasks_notification',
                     'tasks_dispatchedemaillog',
@@ -2422,6 +2434,17 @@ def download_latest_apk(request):
 
 
 
+def _ensure_routine_schema_ready():
+    """
+    Safely runs pending tasks migrations if RoutineWork tables/columns
+    (such as 0009 last_completed_count) are missing on a live host, without deleting any data.
+    """
+    try:
+        call_command('migrate', 'tasks', verbosity=0, interactive=False)
+    except Exception as mig_err:
+        print(f"[RoutineWork] Auto-migrate notice: {mig_err}")
+
+
 class RoutineWorkItemViewSet(viewsets.ModelViewSet):
     """
     Routine Work Items (Daily, Weekly, Monthly, Yearly Checklists)
@@ -2437,23 +2460,48 @@ class RoutineWorkItemViewSet(viewsets.ModelViewSet):
                 user = User.objects.filter(pk=user_id, is_active=True).first()
         return user
 
+    def list(self, request, *args, **kwargs):
+        from django.db.utils import ProgrammingError
+        try:
+            return super().list(request, *args, **kwargs)
+        except ProgrammingError:
+            _ensure_routine_schema_ready()
+            return super().list(request, *args, **kwargs)
+
+    def create(self, request, *args, **kwargs):
+        from django.db.utils import ProgrammingError
+        try:
+            return super().create(request, *args, **kwargs)
+        except ProgrammingError:
+            _ensure_routine_schema_ready()
+            return super().create(request, *args, **kwargs)
+
     def get_queryset(self):
         user = self._resolve_user(self.request)
         if not user:
             return RoutineWorkItem.objects.none()
 
-        qs = RoutineWorkItem.objects.filter(is_active=True)
+        qs = RoutineWorkItem.objects.filter(is_active=True).select_related(
+            'department', 'assigned_to', 'created_by', 'last_completed_by'
+        )
 
-        # Strict Routine Work Isolation:
+        # Departmental Routine Work Visibility:
         # 1. GM and Super Admin see all routine checklist items across all departments.
-        # 2. Department Manager sees routine checklist items for their department.
-        # 3. Staff members strictly and ONLY see checklist items assigned to them.
+        # 2. Any department user (Manager or Staff) sees all items in their department,
+        #    plus any items directly assigned to them or created by them.
+        # 3. Users without a department see items assigned to them or created by them.
         if user.is_gm_or_super():
             pass
-        elif user.role == User.ROLE_DEPT_MANAGER and user.department:
-            qs = qs.filter(department=user.department)
-        else: # STAFF (or user without department)
-            qs = qs.filter(assigned_to=user)
+        elif user.department:
+            qs = qs.filter(
+                Q(department=user.department)
+                | Q(department__isnull=True, created_by__department=user.department)
+                | Q(department__isnull=True, assigned_to__department=user.department)
+                | Q(assigned_to=user)
+                | Q(created_by=user)
+            )
+        else:
+            qs = qs.filter(Q(assigned_to=user) | Q(created_by=user))
 
         freq = self.request.query_params.get('frequency')
         if freq and freq != 'ALL':
@@ -2463,7 +2511,7 @@ class RoutineWorkItemViewSet(viewsets.ModelViewSet):
         if dept and dept != 'ALL':
             if user.is_gm_or_super():
                 qs = qs.filter(department_id=dept)
-            elif user.role == User.ROLE_DEPT_MANAGER and user.department:
+            elif user.department:
                 if str(dept) != str(user.department_id):
                     return RoutineWorkItem.objects.none()
 
@@ -2471,19 +2519,83 @@ class RoutineWorkItemViewSet(viewsets.ModelViewSet):
         if staff and staff != 'ALL':
             if user.is_gm_or_super():
                 qs = qs.filter(assigned_to_id=staff)
-            elif user.role == User.ROLE_DEPT_MANAGER and user.department:
-                qs = qs.filter(assigned_to_id=staff, department=user.department)
+            elif user.department:
+                qs = qs.filter(Q(assigned_to_id=staff, department=user.department) | Q(assigned_to_id=staff, created_by=user))
             else:
                 if str(staff) != str(user.id):
                     return RoutineWorkItem.objects.none()
 
-        return qs.order_by('frequency', 'created_at')
+        return qs.order_by('frequency', '-created_at', 'id')
 
     def perform_create(self, serializer):
         user = self._resolve_user(self.request)
         if not user:
             raise PermissionDenied("Authentication required to create routine checklist items.")
-        serializer.save(created_by=user)
+
+        dept = serializer.validated_data.get('department')
+        assignee = serializer.validated_data.get('assigned_to')
+        if not dept:
+            if assignee and assignee.department:
+                dept = assignee.department
+            elif user.department:
+                dept = user.department
+
+        item = serializer.save(created_by=user, department=dept, is_active=True)
+        log_activity(
+            user,
+            "CREATED_ROUTINE_ITEM",
+            f"Created {item.get_frequency_display()} routine checklist item '{item.title}'",
+            department=item.department
+        )
+
+    def perform_update(self, serializer):
+        user = self._resolve_user(self.request)
+        if not user:
+            raise PermissionDenied("Authentication required to update routine checklist items.")
+        instance = serializer.instance
+        is_allowed = (
+            user.is_gm_or_super()
+            or instance.created_by_id == user.id
+            or instance.assigned_to_id == user.id
+            or (user.department_id and instance.department_id == user.department_id)
+        )
+        if not is_allowed:
+            raise PermissionDenied("You do not have permission to update this checklist item.")
+
+        dept = serializer.validated_data.get('department', instance.department)
+        assignee = serializer.validated_data.get('assigned_to', instance.assigned_to)
+        if not dept and assignee and assignee.department:
+            dept = assignee.department
+
+        item = serializer.save(department=dept)
+        log_activity(
+            user,
+            "UPDATED_ROUTINE_ITEM",
+            f"Updated routine checklist item '{item.title}'",
+            department=item.department
+        )
+
+    def perform_destroy(self, instance):
+        user = self._resolve_user(self.request)
+        if not user:
+            raise PermissionDenied("Authentication required to delete routine checklist items.")
+        is_allowed = (
+            user.is_gm_or_super()
+            or instance.created_by_id == user.id
+            or (user.role == User.ROLE_DEPT_MANAGER and user.department_id and instance.department_id == user.department_id)
+        )
+        if not is_allowed:
+            raise PermissionDenied("Only GM, Department Manager, or the creator can delete a routine checklist item.")
+
+        title = instance.title
+        dept = instance.department
+        instance.delete()
+        log_activity(
+            user,
+            "DELETED_ROUTINE_ITEM",
+            f"Deleted routine checklist item '{title}'",
+            department=dept
+        )
 
     @action(detail=True, methods=['post'], url_path='toggle-complete')
     def toggle_complete(self, request, pk=None):
@@ -2563,6 +2675,14 @@ class RoutineWorkLogViewSet(viewsets.ReadOnlyModelViewSet):
     serializer_class = RoutineWorkLogSerializer
     permission_classes = [permissions.IsAuthenticated]
 
+    def list(self, request, *args, **kwargs):
+        from django.db.utils import ProgrammingError
+        try:
+            return super().list(request, *args, **kwargs)
+        except ProgrammingError:
+            _ensure_routine_schema_ready()
+            return super().list(request, *args, **kwargs)
+
     def _resolve_user(self, request):
         user = request.user
         if not user or not user.is_authenticated:
@@ -2578,16 +2698,21 @@ class RoutineWorkLogViewSet(viewsets.ReadOnlyModelViewSet):
 
         qs = RoutineWorkLog.objects.all()
 
-        # Strict Routine Work Log Isolation:
+        # Routine Work Log Isolation:
         # GM/Super Admin see all logs.
-        # Dept Manager sees logs of their department.
-        # Staff see only logs of items assigned to them or completed by them.
+        # Department users (Managers & Staff) see logs for items in their department or created/completed by them.
+        # Users without a department see logs of items assigned to/created by/completed by them.
         if user.is_gm_or_super():
             pass
-        elif user.role == User.ROLE_DEPT_MANAGER and user.department:
-            qs = qs.filter(Q(item__department=user.department) | Q(item__assigned_to=user) | Q(completed_by=user))
-        else: # STAFF
-            qs = qs.filter(Q(item__assigned_to=user) | Q(completed_by=user))
+        elif user.department:
+            qs = qs.filter(
+                Q(item__department=user.department)
+                | Q(item__assigned_to=user)
+                | Q(item__created_by=user)
+                | Q(completed_by=user)
+            )
+        else:
+            qs = qs.filter(Q(item__assigned_to=user) | Q(item__created_by=user) | Q(completed_by=user))
 
         item_id = self.request.query_params.get('item')
         if item_id:

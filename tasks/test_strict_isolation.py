@@ -115,9 +115,13 @@ def run_verification():
         assert nandha in recipients_t3 and pavit in recipients_t3, "FAILURE: Co-assignees missing in t3!"
         print("[VERIFIED 4] Notifications strictly sent only to assignee and co-assignees. Never leaked to other staff/managers.")
 
-        # Verification 5: Routine Work Checklist Isolation
+        # Verification 5: Routine Work Checklist Departmental Visibility & Cross-Dept Isolation
+        it_dept = Department.objects.filter(code='IT').first() or Department.objects.create(
+            name='IT Verify Dept', code='ITV', description='Verification Dept'
+        )
         r1 = RoutineWorkItem.objects.create(title='Nandha Daily Inspection', department=td, assigned_to=nandha, created_by=gm, frequency='DAILY')
         r2 = RoutineWorkItem.objects.create(title='Pavithran Daily Bus Cleaning', department=td, assigned_to=pavit, created_by=gm, frequency='DAILY')
+        r3 = RoutineWorkItem.objects.create(title='IT Data Center Temperature Check', department=it_dept, created_by=gm, frequency='DAILY')
 
         rview = RoutineWorkItemViewSet()
         req_pavit_r = Request(rf.get('/api/routine-items/'))
@@ -125,9 +129,10 @@ def run_verification():
         rview.request = req_pavit_r
         pavit_routine_ids = [r.id for r in rview.get_queryset()]
 
-        assert r1.id not in pavit_routine_ids, "SECURITY VIOLATION: Pavithran saw Nandha routine item r1!"
+        assert r1.id in pavit_routine_ids, "FAILURE: Pavithran did not see same-department routine item r1!"
         assert r2.id in pavit_routine_ids, "FAILURE: Pavithran did not see his routine item r2!"
-        print("[VERIFIED 5] Routine checklist strictly isolated to assigned individual.")
+        assert r3.id not in pavit_routine_ids, "SECURITY VIOLATION: Pavithran saw other-department routine item r3!"
+        print("[VERIFIED 5] Same-department users share routine checklists while other departments stay isolated.")
 
         # Verification 6: Unauthorized Direct Task Detail Access (404)
         # Pavithran attempts to fetch Nandha's task t1 by ID
