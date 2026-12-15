@@ -2408,18 +2408,17 @@ def get_app_version(request):
                 pass
 
     return Response({
-        "version": "2.4.6",
-        "versionCode": 25,
-        "apkUrl": "https://www.rguedu.in/nextup/NextUp.apk?v=25",
-        "fallbackApkUrl": "https://www.rguedu.in/nextup/NextUp.apk?v=25",
+        "version": "2.4.7",
+        "versionCode": 26,
+        "apkUrl": "https://www.rguedu.in/nextup/NextUp.apk?v=26",
+        "fallbackApkUrl": "https://www.rguedu.in/nextup/NextUp.apk?v=26",
         "releaseNotes": [
-            "Task Details Error Resolved: Fixed 'Rendered more hooks than during previous render' React hook error when opening tasks",
-            "Persistent Update Synchronization: Clean build v2.4.6 (Build 25) prevents recurring update prompts",
-            "Task Crash Protection: Safe task status and priority fallbacks in modal view",
-            "PowerPoint Presentation Support: Upload and view .ppt and .pptx presentations",
-            "Multi-Attachment Support: Upload photos, PDFs, Excel sheets, and PPT documents"
+            "Multi-Member Task Visibility: All co-assigned members (same or cross-department) now see tasks and urgent alerts",
+            "Routine Work Self-Assign & Privacy: Added GM Self Assign across all departments with strict user-only visibility",
+            "Departmental Routine Isolation: Non-executive staff only see routine checklists assigned to them or their department team",
+            "Version Update v2.4.7 (Build 26): Synchronized mobile app build with live server fixes"
         ],
-        "publishedAt": "2026-11-10",
+        "publishedAt": "2026-12-15",
         "mandatory": False
     })
 
