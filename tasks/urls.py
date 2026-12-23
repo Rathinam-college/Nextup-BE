@@ -14,7 +14,8 @@ from .views import (
     restore_database_sql, restore_database_json,
     admin_system_stats, clear_database, get_email_status, send_test_email,
     update_email_settings, get_app_version, download_latest_apk,
-    register_device, test_push_notification, admin_user_sessions, ping_user_activity
+    register_device, test_push_notification, admin_user_sessions, ping_user_activity,
+    handover_preview, handover_execute
 )
 
 router = DefaultRouter()
@@ -43,6 +44,8 @@ urlpatterns = [
     path('admin/restore/json/', restore_database_json, name='restore_database_json'),
     path('admin/system-stats/', admin_system_stats, name='admin_system_stats'),
     path('admin/clear-database/', clear_database, name='clear_database'),
+    path('admin/handover-preview/', handover_preview, name='handover_preview'),
+    path('admin/handover-execute/', handover_execute, name='handover_execute'),
     path('admin/email-status/', get_email_status, name='get_email_status'),
     path('admin/email-settings/', update_email_settings, name='update_email_settings'),
     path('admin/send-test-email/', send_test_email, name='send_test_email'),

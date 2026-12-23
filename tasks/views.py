@@ -43,7 +43,8 @@ from .services import (
     sync_email_credentials,
     notify_meeting_scheduled, notify_meeting_reminder,
     parse_task_meeting_data, build_google_calendar_url,
-    build_co_assign_task_q, build_co_assign_dept_q, get_task_target_recipients
+    build_co_assign_task_q, build_co_assign_dept_q, get_task_target_recipients,
+    replace_user_in_task_metadata
 )
 
 
@@ -2770,3 +2771,272 @@ class RoutineWorkLogViewSet(viewsets.ReadOnlyModelViewSet):
         if period:
             qs = qs.filter(period_identifier=period)
         return qs.order_by('-completed_at')
+
+
+# --- Staff Work Handover & Account Replacement APIs (GM & Super Admin) ---
+
+@api_view(['GET'])
+@permission_classes([IsGMOrSuperAdmin])
+def handover_preview(request):
+    """
+    Returns live counts of all working, waiting, pending, co-assigned, and routine
+    work currently owned by a given user before executing a handover/replacement.
+    """
+    from_user_id = request.query_params.get('from_user_id')
+    if not from_user_id:
+        return Response({'error': 'from_user_id query parameter is required.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    from_user = User.objects.select_related('department').filter(pk=from_user_id).first()
+    if not from_user:
+        return Response({'error': 'Source user not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    primary_tasks = Task.objects.filter(assigned_to=from_user)
+    todo_count = primary_tasks.filter(status=Task.STATUS_TODO).count()
+    in_progress_count = primary_tasks.filter(status=Task.STATUS_IN_PROGRESS).count()
+    pending_gm_count = primary_tasks.filter(status=Task.STATUS_PENDING_GM_APPROVAL).count()
+    changes_requested_count = primary_tasks.filter(status=Task.STATUS_CHANGES_REQUESTED).count()
+    closed_count = primary_tasks.filter(status=Task.STATUS_CLOSED).count()
+    active_total = todo_count + in_progress_count + pending_gm_count + changes_requested_count
+
+    co_qs = Task.objects.filter(build_co_assign_task_q(from_user.id)).exclude(assigned_to=from_user)
+    co_active_count = co_qs.exclude(status=Task.STATUS_CLOSED).count()
+    co_all_count = co_qs.count()
+
+    routine_qs = RoutineWorkItem.objects.filter(assigned_to=from_user)
+    routine_active_count = routine_qs.filter(is_active=True).count()
+    routine_all_count = routine_qs.count()
+
+    created_tasks_count = Task.objects.filter(created_by=from_user).count()
+    created_routine_count = RoutineWorkItem.objects.filter(created_by=from_user).count()
+    comments_count = TaskComment.objects.filter(author=from_user).count()
+
+    return Response({
+        'from_user': {
+            'id': from_user.id,
+            'username': from_user.username,
+            'full_name': from_user.get_full_name() or from_user.username,
+            'email': from_user.email or '',
+            'role': from_user.role,
+            'role_display': from_user.get_role_display(),
+            'department': from_user.department_id,
+            'department_name': from_user.department.name if from_user.department else 'Global / None',
+            'department_code': from_user.department.code if from_user.department else '',
+            'is_active': from_user.is_active,
+        },
+        'tasks': {
+            'todo': todo_count,
+            'in_progress': in_progress_count,
+            'pending_gm_approval': pending_gm_count,
+            'changes_requested': changes_requested_count,
+            'closed': closed_count,
+            'active_total': active_total,
+            'all_total': active_total + closed_count,
+        },
+        'co_assigned_tasks': {
+            'active_total': co_active_count,
+            'all_total': co_all_count,
+        },
+        'routine_items': {
+            'active_total': routine_active_count,
+            'all_total': routine_all_count,
+        },
+        'created_records': {
+            'tasks_created': created_tasks_count,
+            'routines_created': created_routine_count,
+            'comments_authored': comments_count,
+        },
+    })
+
+
+@api_view(['POST'])
+@permission_classes([IsGMOrSuperAdmin])
+def handover_execute(request):
+    """
+    Reassigns ('pushes') tasks, co-assignments, and routine checklists from an
+    outgoing/old user to a replacement (new or existing staff/manager across any
+    department), with optional department updates and optional deactivation or
+    safe permanent deletion of the outgoing user.
+    """
+    data = request.data or {}
+    from_user_id = data.get('from_user_id')
+    to_user_id = data.get('to_user_id')
+
+    if not from_user_id or not to_user_id:
+        return Response({'error': 'Both from_user_id and to_user_id are required.'}, status=status.HTTP_400_BAD_REQUEST)
+    if str(from_user_id) == str(to_user_id):
+        return Response({'error': 'Source and target personnel cannot be the same user.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    from_user = User.objects.select_related('department').filter(pk=from_user_id).first()
+    to_user = User.objects.select_related('department').filter(pk=to_user_id).first()
+    if not from_user or not to_user:
+        return Response({'error': 'Source or target user account not found.'}, status=status.HTTP_404_NOT_FOUND)
+    if not to_user.is_active:
+        return Response({'error': f"Target user '{to_user.get_full_name() or to_user.username}' is inactive. Activate their account first."}, status=status.HTTP_400_BAD_REQUEST)
+
+    task_scope = str(data.get('task_scope', 'ACTIVE_ONLY')).upper()
+    if task_scope not in ('ACTIVE_ONLY', 'ALL'):
+        task_scope = 'ACTIVE_ONLY'
+
+    transfer_primary = bool(data.get('transfer_primary_tasks', True))
+    transfer_co = bool(data.get('transfer_co_assignments', True))
+    transfer_routines = bool(data.get('transfer_routine_items', True))
+    notify_target = bool(data.get('notify_new_assignee', True))
+    dept_mode = data.get('update_department', 'KEEP')
+    remove_mode = str(data.get('remove_old_user_mode', 'KEEP')).upper()
+    if remove_mode not in ('KEEP', 'DEACTIVATE', 'DELETE'):
+        return Response({'error': 'Invalid remove_old_user_mode. Use KEEP, DEACTIVATE, or DELETE.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    if remove_mode in ('DEACTIVATE', 'DELETE'):
+        if from_user.id == request.user.id:
+            return Response({'error': 'You cannot deactivate or delete your own currently logged-in account.'}, status=status.HTTP_400_BAD_REQUEST)
+        if from_user.role == User.ROLE_SUPER_ADMIN and request.user.role != User.ROLE_SUPER_ADMIN:
+            return Response({'error': 'Only a Super Admin can deactivate or delete another Super Admin account.'}, status=status.HTTP_403_FORBIDDEN)
+        if remove_mode == 'DELETE' and from_user.role == User.ROLE_SUPER_ADMIN:
+            other_admins = User.objects.filter(role=User.ROLE_SUPER_ADMIN, is_active=True).exclude(pk=from_user.id).count()
+            if other_admins == 0:
+                return Response({'error': 'Cannot delete the last remaining active Super Admin account.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    # Resolve optional department transition
+    dest_dept = None
+    if dept_mode == 'TARGET_USER_DEPT':
+        dest_dept = to_user.department
+    elif dept_mode not in ('KEEP', '', None):
+        dest_dept = Department.objects.filter(pk=dept_mode).first()
+        if not dest_dept:
+            return Response({'error': 'Selected target department was not found.'}, status=status.HTTP_404_NOT_FOUND)
+
+    old_name = from_user.get_full_name() or from_user.username
+    new_name = to_user.get_full_name() or to_user.username
+    actor_name = request.user.get_full_name() or request.user.username
+
+    tasks_transferred = 0
+    co_tasks_transferred = 0
+    routines_transferred = 0
+
+    with transaction.atomic():
+        # 1. Transfer Primary Tasks
+        if transfer_primary:
+            primary_qs = Task.objects.select_related('department').filter(assigned_to=from_user)
+            if task_scope == 'ACTIVE_ONLY':
+                primary_qs = primary_qs.filter(
+                    status__in=[
+                        Task.STATUS_TODO,
+                        Task.STATUS_IN_PROGRESS,
+                        Task.STATUS_PENDING_GM_APPROVAL,
+                        Task.STATUS_CHANGES_REQUESTED,
+                    ]
+                )
+
+            for t in list(primary_qs):
+                t.assigned_to = to_user
+                if dest_dept is not None:
+                    t.department = dest_dept
+                if t.is_gm_own_task and not to_user.is_gm_or_super():
+                    t.is_gm_own_task = False
+                new_desc, desc_changed = replace_user_in_task_metadata(t.description, from_user, to_user, dest_dept=dest_dept)
+                if desc_changed:
+                    t.description = new_desc
+                t.save()
+                tasks_transferred += 1
+                if t.status != Task.STATUS_CLOSED:
+                    TaskComment.objects.create(
+                        task=t,
+                        author=request.user,
+                        content=f"[Handover] Task reassigned from {old_name} to {new_name} by {actor_name}.",
+                    )
+
+        # 2. Transfer Co-Assigned Multi-Member & Meeting Participations
+        if transfer_co:
+            co_qs = Task.objects.select_related('department').filter(build_co_assign_task_q(from_user.id))
+            if task_scope == 'ACTIVE_ONLY':
+                co_qs = co_qs.exclude(status=Task.STATUS_CLOSED)
+
+            for t in list(co_qs):
+                new_desc, desc_changed = replace_user_in_task_metadata(t.description, from_user, to_user, dest_dept=dest_dept)
+                if desc_changed:
+                    t.description = new_desc
+                    if t.is_gm_own_task and not to_user.is_gm_or_super():
+                        t.is_gm_own_task = False
+                    t.save(update_fields=['description', 'is_gm_own_task', 'updated_at'])
+                    co_tasks_transferred += 1
+
+        # 3. Transfer Routine Work Checklists
+        if transfer_routines:
+            r_qs = RoutineWorkItem.objects.filter(assigned_to=from_user)
+            for item in list(r_qs):
+                item.assigned_to = to_user
+                if dest_dept is not None:
+                    item.department = dest_dept
+                elif dept_mode == 'TARGET_USER_DEPT' and to_user.department is None:
+                    item.department = None
+                item.save()
+                routines_transferred += 1
+
+        # 4. Optional Account Deactivation / Removal
+        removal_summary = 'Kept existing account active'
+        if remove_mode == 'DEACTIVATE':
+            from_user.is_active = False
+            from_user.save(update_fields=['is_active'])
+            UserSessionLog.objects.filter(user=from_user, is_active=True).update(is_active=False, logout_time=timezone.now())
+            UserDevice.objects.filter(user=from_user, is_active=True).update(is_active=False)
+            removal_summary = f"Deactivated account '@{from_user.username}'"
+        elif remove_mode == 'DELETE':
+            # Reassign CASCADE creator/author FKs first so company task/routine/comment history is NEVER lost
+            Task.objects.filter(created_by=from_user).update(created_by=to_user)
+            RoutineWorkItem.objects.filter(created_by=from_user).update(created_by=to_user)
+            TaskComment.objects.filter(author=from_user).update(author=to_user)
+            deleted_username = from_user.username
+            from_user.delete()
+            removal_summary = f"Permanently deleted account '@{deleted_username}' (history preserved under '{new_name}')"
+
+        summary_msg = (
+            f"Handover completed from '{old_name}' to '{new_name}': "
+            f"{tasks_transferred} task(s), {co_tasks_transferred} co-assigned task(s), "
+            f"{routines_transferred} routine checklist(s) pushed. Account action: {removal_summary}."
+        )
+
+        log_activity(
+            request.user,
+            "STAFF_HANDOVER",
+            summary_msg,
+            department=dest_dept or to_user.department,
+        )
+
+        total_moved = tasks_transferred + co_tasks_transferred + routines_transferred
+        if notify_target and total_moved > 0:
+            subject = f"📋 Work Handover Assigned to You ({total_moved} Item{'s' if total_moved != 1 else ''})"
+            body = (
+                f"Hello {new_name},\n\n"
+                f"{actor_name} has transferred active work items from {old_name} to your NextUp queue:\n\n"
+                f"• Direct Tasks Pushed: {tasks_transferred}\n"
+                f"• Co-Assigned Team Tasks: {co_tasks_transferred}\n"
+                f"• Routine Work Checklists: {routines_transferred}\n"
+                f"• Scope: {'Working, Waiting & Pending Only' if task_scope == 'ACTIVE_ONLY' else 'All Tasks (incl. Closed)'}\n\n"
+                f"Please log in to NextUp to review and continue these deliverables."
+            )
+            try:
+                dispatch_email_and_notification(
+                    recipient=to_user,
+                    subject=subject,
+                    body=body,
+                    event_type='STAFF_HANDOVER',
+                    task=None,
+                    title=subject,
+                    force=True,
+                )
+            except Exception as notify_err:
+                print(f"[Handover] Warning dispatching notification: {notify_err}")
+
+    return Response({
+        'status': 'success',
+        'message': summary_msg,
+        'transferred': {
+            'primary_tasks': tasks_transferred,
+            'co_assigned_tasks': co_tasks_transferred,
+            'routine_items': routines_transferred,
+            'total': tasks_transferred + co_tasks_transferred + routines_transferred,
+        },
+        'remove_old_user_mode': remove_mode,
+        'removal_summary': removal_summary,
+    })
+

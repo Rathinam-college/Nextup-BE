@@ -7,8 +7,8 @@ django.setup()
 from django.test import RequestFactory
 from django.db import transaction
 from rest_framework.request import Request
-from tasks.models import User, Department, Task, RoutineWorkItem
-from tasks.views import TaskViewSet, RoutineWorkItemViewSet, dashboard_stats
+from tasks.models import User, Department, Task, TaskComment, RoutineWorkItem
+from tasks.views import TaskViewSet, RoutineWorkItemViewSet, dashboard_stats, handover_preview, handover_execute
 from tasks.services import get_task_target_recipients
 
 
@@ -217,10 +217,119 @@ def run_verification():
         assert t_multi.id not in [t.id for t in tview_p.get_queryset()], "PRIVACY VIOLATION: Unrelated staff saw 3-member task!"
         print("[VERIFIED 8] 3-member cross-department task (quoted & integer JSON IDs) is visible to ALL 3 members and hidden from non-members.")
 
+        # Verification 9: Staff / Manager Handover & Optional Removal (Active Only + Dept Change + Safe Delete)
+        import json as _json_ho
+        leaving_u = User.objects.create(username='leaving_staff_verify', email='leaving@verify.local', role=User.ROLE_STAFF, department=td)
+        new_mgr = User.objects.create(username='new_mgr_verify', email='newmgr@verify.local', role=User.ROLE_DEPT_MANAGER, department=it_dept)
+        co_mate = User.objects.create(username='co_mate_verify', email='comate@verify.local', role=User.ROLE_STAFF, department=td)
+
+        t_ho_todo = Task.objects.create(title='HO Todo', department=td, assigned_to=leaving_u, created_by=gm, status=Task.STATUS_TODO)
+        t_ho_prog = Task.objects.create(title='HO InProgress', department=td, assigned_to=leaving_u, created_by=leaving_u, status=Task.STATUS_IN_PROGRESS)
+        t_ho_wait = Task.objects.create(title='HO Waiting', department=td, assigned_to=leaving_u, created_by=gm, status=Task.STATUS_PENDING_GM_APPROVAL)
+        t_ho_closed = Task.objects.create(title='HO Closed', department=td, assigned_to=leaving_u, created_by=gm, status=Task.STATUS_CLOSED)
+
+        co_ho_meta = [
+            {'index': 1, 'deptName': td.name, 'deptCode': td.code, 'departmentId': td.id, 'staffName': co_mate.username, 'staffId': co_mate.id, 'assignedToId': co_mate.id},
+            {'index': 2, 'deptName': td.name, 'deptCode': td.code, 'departmentId': td.id, 'staffName': leaving_u.username, 'staffId': str(leaving_u.id)},
+        ]
+        meet_ho_meta = {'isMeeting': True, 'attendees': [{'id': co_mate.id, 'name': co_mate.username}, {'id': str(leaving_u.id), 'name': leaving_u.username}]}
+        t_ho_co = Task.objects.create(
+            title='HO Co-Assigned & Meeting',
+            description=f"Keep this note.\n\n📋 Co-Assigned Departments & Staff Members:\n• [TD] : {co_mate.username}\n• [TD] : {leaving_u.username}\n<!-- CO_ASSIGN_TEAM:{_json_ho.dumps(co_ho_meta)} -->\n<!-- MEETING_DATA:{_json_ho.dumps(meet_ho_meta)} -->",
+            department=td,
+            assigned_to=co_mate,
+            created_by=gm,
+            status=Task.STATUS_IN_PROGRESS,
+        )
+        r_ho = RoutineWorkItem.objects.create(title='HO Daily Check', department=td, assigned_to=leaving_u, created_by=leaving_u, frequency='DAILY')
+        ho_comment = TaskComment.objects.create(task=t_ho_prog, author=leaving_u, content='Working on handover task')
+
+        # 9a. Preview endpoint counts as GM
+        req_prev = rf.get(f'/api/admin/handover-preview/?from_user_id={leaving_u.id}')
+        req_prev.user = gm
+        resp_prev = handover_preview(req_prev)
+        assert resp_prev.status_code == 200, f"Preview failed: {resp_prev.data}"
+        assert resp_prev.data['tasks']['todo'] == 1
+        assert resp_prev.data['tasks']['in_progress'] == 1
+        assert resp_prev.data['tasks']['pending_gm_approval'] == 1
+        assert resp_prev.data['tasks']['active_total'] == 3
+        assert resp_prev.data['tasks']['closed'] == 1
+        assert resp_prev.data['co_assigned_tasks']['active_total'] == 1
+        assert resp_prev.data['routine_items']['all_total'] == 1
+
+        # 9b. Execute Handover: ACTIVE_ONLY, TARGET_USER_DEPT (TD -> IT), KEEP old user active
+        req_exec_keep = rf.post(
+            '/api/admin/handover-execute/',
+            data=_json_ho.dumps({
+                'from_user_id': leaving_u.id,
+                'to_user_id': new_mgr.id,
+                'task_scope': 'ACTIVE_ONLY',
+                'transfer_primary_tasks': True,
+                'transfer_co_assignments': True,
+                'transfer_routine_items': True,
+                'update_department': 'TARGET_USER_DEPT',
+                'notify_new_assignee': False,
+                'remove_old_user_mode': 'KEEP',
+            }),
+            content_type='application/json',
+        )
+        req_exec_keep.user = gm
+        resp_keep = handover_execute(req_exec_keep)
+        assert resp_keep.status_code == 200, f"Handover KEEP failed: {resp_keep.data}"
+        assert resp_keep.data['transferred']['primary_tasks'] == 3
+        assert resp_keep.data['transferred']['co_assigned_tasks'] == 1
+        assert resp_keep.data['transferred']['routine_items'] == 1
+
+        for tid in (t_ho_todo.id, t_ho_prog.id, t_ho_wait.id):
+            t_ref = Task.objects.get(pk=tid)
+            assert t_ref.assigned_to_id == new_mgr.id, f"Task {tid} not moved to new_mgr"
+            assert t_ref.department_id == it_dept.id, f"Task {tid} dept not updated to IT"
+
+        t_closed_ref = Task.objects.get(pk=t_ho_closed.id)
+        assert t_closed_ref.assigned_to_id == leaving_u.id, "Closed task should remain untouched when scope=ACTIVE_ONLY"
+
+        t_co_ref = Task.objects.get(pk=t_ho_co.id)
+        assert 'Keep this note.' in t_co_ref.description
+        assert new_mgr.id in {u.id for u in get_task_target_recipients(t_co_ref)}
+        assert leaving_u.id not in {u.id for u in get_task_target_recipients(t_co_ref)}
+
+        r_ho_ref = RoutineWorkItem.objects.get(pk=r_ho.id)
+        assert r_ho_ref.assigned_to_id == new_mgr.id
+        assert r_ho_ref.department_id == it_dept.id
+
+        leaving_u.refresh_from_db()
+        assert leaving_u.is_active is True, "KEEP mode must preserve leaving_u active!"
+
+        # 9c. Execute Handover: ALL + DELETE -> old account deleted, history (closed task + created task/comment/routine) safely preserved!
+        req_exec_del = rf.post(
+            '/api/admin/handover-execute/',
+            data=_json_ho.dumps({
+                'from_user_id': leaving_u.id,
+                'to_user_id': new_mgr.id,
+                'task_scope': 'ALL',
+                'transfer_primary_tasks': True,
+                'transfer_co_assignments': True,
+                'transfer_routine_items': True,
+                'update_department': 'KEEP',
+                'notify_new_assignee': False,
+                'remove_old_user_mode': 'DELETE',
+            }),
+            content_type='application/json',
+        )
+        req_exec_del.user = gm
+        resp_del = handover_execute(req_exec_del)
+        assert resp_del.status_code == 200, f"Handover DELETE failed: {resp_del.data}"
+        assert not User.objects.filter(pk=leaving_u.id).exists(), "Old user should be deleted when mode=DELETE"
+        assert Task.objects.filter(pk=t_ho_prog.id, created_by=new_mgr).exists(), "Task created_by CASCADE protection failed!"
+        assert Task.objects.filter(pk=t_ho_closed.id, assigned_to=new_mgr).exists(), "Closed task should transfer on ALL scope!"
+        assert TaskComment.objects.filter(pk=ho_comment.id, author=new_mgr).exists(), "Comment author CASCADE protection failed!"
+        assert RoutineWorkItem.objects.filter(pk=r_ho.id, created_by=new_mgr).exists(), "RoutineWork created_by CASCADE protection failed!"
+        print("[VERIFIED 9] Staff handover preview, active/co-assigned/routine transfer, dept shift, and optional keep/delete passed.")
+
         # Rollback all test data so database remains unchanged
         transaction.set_rollback(True)
         print("\n=======================================================")
-        print("  ALL 8 STRICT TASK ISOLATION TESTS PASSED PERFECTLY!  ")
+        print("  ALL 9 STRICT ISOLATION & HANDOVER TESTS PASSED!      ")
         print("=======================================================\n")
 
 

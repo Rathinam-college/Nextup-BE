@@ -2813,3 +2813,143 @@ def notify_meeting_reminder(task, sender=None, force=True):
 
     return dispatched
 
+
+def replace_user_in_task_metadata(description, old_user, new_user, dest_dept=None):
+    """
+    Replaces old_user with new_user inside CO_ASSIGN_TEAM and MEETING_DATA JSON
+    blocks (and updates the readable Co-Assigned bullet block cleanly without losing
+    notes, GM_DIRECTIVE, or meeting metadata). Returns (new_description, changed).
+    """
+    if not description:
+        return description, False
+
+    import json
+    updated_desc = description
+    changed = False
+    old_id_str = str(old_user.id)
+    new_name = new_user.get_full_name() or new_user.username
+    new_email = new_user.email or ''
+    target_dept_obj = dest_dept if dest_dept is not None else getattr(new_user, 'department', None)
+
+    # 1. Update CO_ASSIGN_TEAM block
+    co_match = re.search(r'<!-- CO_ASSIGN_TEAM:(.*?) -->', updated_desc, flags=re.DOTALL)
+    if co_match and co_match.group(1):
+        try:
+            team_info = json.loads(co_match.group(1))
+            if isinstance(team_info, list):
+                new_team = []
+                seen_ids = set()
+                local_changed = False
+
+                for item in team_info:
+                    if not isinstance(item, dict):
+                        continue
+                    item_uid = item.get('assignedToId')
+                    if item_uid is None or str(item_uid).strip() == '':
+                        item_uid = item.get('staffId')
+                    uid_str = str(item_uid).strip() if item_uid is not None else ''
+
+                    if uid_str == old_id_str:
+                        local_changed = True
+                        if str(new_user.id) in seen_ids:
+                            continue
+                        seen_ids.add(str(new_user.id))
+                        d_obj = target_dept_obj
+                        new_entry = {
+                            'index': len(new_team) + 1,
+                            'deptName': d_obj.name if d_obj else (item.get('deptName') or ''),
+                            'deptCode': d_obj.code if d_obj else (item.get('deptCode') or ''),
+                            'departmentId': d_obj.id if d_obj else item.get('departmentId'),
+                            'staffName': new_name,
+                            'staffEmail': new_email,
+                            'staffId': new_user.id,
+                            'assignedToId': new_user.id,
+                        }
+                        new_team.append(new_entry)
+                    else:
+                        if uid_str:
+                            if uid_str in seen_ids:
+                                continue
+                            seen_ids.add(uid_str)
+                        item_copy = dict(item)
+                        item_copy['index'] = len(new_team) + 1
+                        new_team.append(item_copy)
+
+                if local_changed:
+                    changed = True
+                    team_bullets = []
+                    for m in new_team:
+                        d_label = m.get('deptName') or ''
+                        d_code = m.get('deptCode') or ''
+                        dept_str = f"{d_label}{' - ' + d_code if d_code and d_code not in d_label else ''}".strip()
+                        s_name = m.get('staffName') or 'Unassigned'
+                        s_mail = m.get('staffEmail') or ''
+                        team_bullets.append(
+                            f"• [{dept_str or 'Dept'}] : {s_name}{f' ({s_mail})' if s_mail else ''}"
+                        )
+                    metadata_json = json.dumps(new_team)
+                    replacement_block = (
+                        "📋 Co-Assigned Departments & Staff Members:\n"
+                        + "\n".join(team_bullets)
+                        + f"\n<!-- CO_ASSIGN_TEAM:{metadata_json} -->"
+                    )
+                    updated_desc = re.sub(
+                        r'(?:📋 Co-Assigned Departments & Staff Members:\r?\n(?:• [^\n]*\r?\n)*)?<!-- CO_ASSIGN_TEAM:.*?-->',
+                        lambda _m: replacement_block,
+                        updated_desc,
+                        count=1,
+                        flags=re.DOTALL,
+                    )
+        except Exception as e:
+            print(f"[Handover] Failed updating CO_ASSIGN_TEAM JSON: {e}")
+
+    # 2. Update MEETING_DATA attendees block
+    meet_match = re.search(r'<!-- MEETING_DATA:(.*?) -->', updated_desc, flags=re.DOTALL)
+    if meet_match and meet_match.group(1):
+        try:
+            meet_data = json.loads(meet_match.group(1))
+            attendees = meet_data.get('attendees') if isinstance(meet_data, dict) else None
+            if isinstance(attendees, list):
+                new_attendees = []
+                seen_att = set()
+                meet_changed = False
+                for att in attendees:
+                    if not isinstance(att, dict):
+                        continue
+                    aid = str(att.get('id')).strip() if att.get('id') is not None else ''
+                    if aid == old_id_str:
+                        meet_changed = True
+                        if str(new_user.id) in seen_att:
+                            continue
+                        seen_att.add(str(new_user.id))
+                        d_obj = target_dept_obj
+                        new_attendees.append({
+                            'id': new_user.id,
+                            'name': new_name,
+                            'email': new_email,
+                            'deptName': d_obj.name if d_obj else (att.get('deptName') or ''),
+                        })
+                    else:
+                        if aid:
+                            if aid in seen_att:
+                                continue
+                            seen_att.add(aid)
+                        new_attendees.append(att)
+
+                if meet_changed:
+                    changed = True
+                    meet_data['attendees'] = new_attendees
+                    meet_json = json.dumps(meet_data)
+                    updated_desc = re.sub(
+                        r'<!-- MEETING_DATA:.*?-->',
+                        lambda _m: f"<!-- MEETING_DATA:{meet_json} -->",
+                        updated_desc,
+                        count=1,
+                        flags=re.DOTALL,
+                    )
+        except Exception as e:
+            print(f"[Handover] Failed updating MEETING_DATA JSON: {e}")
+
+    return updated_desc, changed
+
+
